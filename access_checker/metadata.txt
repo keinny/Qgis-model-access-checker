@@ -2,9 +2,9 @@
 name=Access Checker
 qgisMinimumVersion=3.22
 qgisMaximumVersion=3.99
-description=Find parcels that have no road access (locked or landlocked parcels).
-about=Checks every parcel in a layer and marks it Yes, No or Check for road access, with the reason and the length of its frontage. Two methods: a stricter check, and the original method, where touching any open land is enough. Give the stricter check a road layer (lines or polygons), or leave roads out and it treats the gaps between parcels as roads. Parcels behind other parcels are found even when a road is near. Small drawing gaps between parcels are ignored. Works from its toolbar button, the Processing Toolbox, models and batch runs. Your own layers are never changed. No external Python packages are needed. The result depends on how well the parcels and roads are drawn and does not prove a legal right of way.
-version=0.2.2
+description=Find parcels that have no road access (locked or landlocked parcels). Made in Zambia for surveyors, planners and councils.
+about=The original version of Access Checker was used in the land titling programme in Zambia to find parcels without access, mostly in unplanned settlements, where homes were often built before any roads were laid out. The plugin checks every parcel in a layer and marks it Yes, No or Check for road access, with the reason and the length of its frontage. Two methods: a stricter check, and the original method, where touching any open land is enough. Give the stricter check a road layer (lines or polygons), or leave roads out and it treats the gaps between parcels as roads. Parcels behind other parcels are found even when a road is near. Small drawing gaps between parcels are ignored. It also measures the width of the road reserve in front of each parcel and adds a note where it is narrower than the advised 12 m. From road centre lines it can draw a road reserve of 12 m, or a width you choose, and mark the parcels that reach into it. Works from its toolbar button, the Processing Toolbox, models and batch runs. Your own layers are never changed. No external Python packages are needed. The result depends on how well the parcels and roads are drawn and does not prove a legal right of way.
+version=0.4.1
 author=Kenneth Nondo
 email=kennethnondo@gmail.com
 homepage=https://github.com/keinny/Qgis-model-access-checker
@@ -12,12 +12,20 @@ repository=https://github.com/keinny/Qgis-model-access-checker
 tracker=https://github.com/keinny/Qgis-model-access-checker/issues
 category=Vector
 icon=icon.png
-tags=parcels,cadastre,road access,landlocked,locked parcels,frontage,planning,land,plots,processing
+tags=zambia,land titling,unplanned settlements,road reserve,parcels,cadastre,road access,landlocked,locked parcels,frontage,planning,land,plots,processing
 experimental=True
 deprecated=False
 hasProcessingProvider=yes
 server=False
 changelog=
+    0.4.1 (2026-12-25)
+    - Added the background of the plugin to the description.
+    0.4.0 (2026-12-25)
+    - Draws the road reserve from road centre lines, 12 m wide in total or a width you choose.
+    - Marks parcels that reach into that road reserve and says by how much.
+    0.3.0 (2026-12-25)
+    - Measures the width of the road reserve in front of each parcel.
+    - Adds a note advising roads that are at least 12 m wide. The width can be changed.
     0.2.2 (2026-12-25)
     - Links now point to the public repository.
     0.2.1 (2026-12-24)

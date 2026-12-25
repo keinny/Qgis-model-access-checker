@@ -9,8 +9,9 @@ from qgis.core import (
     QgsFeatureRequest, QgsFeatureSink, QgsField, QgsFields, QgsFillSymbol, QgsGeometry, QgsProcessing,
     QgsProcessingAlgorithm, QgsProcessingException, QgsProcessingFeatureSource,
     QgsProcessingLayerPostProcessorInterface, QgsProcessingOutputNumber, QgsProcessingParameterFeatureSink,
-    QgsProcessingParameterEnum, QgsProcessingParameterFeatureSource, QgsProcessingParameterNumber, QgsRectangle, QgsRendererCategory,
-    QgsUnitTypes,
+    QgsProcessingParameterEnum, QgsProcessingParameterFeatureSource,
+    QgsProcessingParameterNumber, QgsRectangle, QgsRendererCategory,
+    QgsSingleSymbolRenderer, QgsUnitTypes, QgsWkbTypes,
 )
 from qgis.PyQt.QtCore import QVariant
 from qgis.PyQt.QtGui import QIcon
@@ -28,18 +29,30 @@ no narrowest access.</p>
 <p><b>With a road layer</b> a parcel has access when it faces a road within the search distance and no
 other parcel is in the way. Roads can be lines or polygons.</p>
 <p><b>Without a road layer</b> the gaps between parcels are taken to be roads.</p>
-<p>The result is a copy of the parcels with three new columns:</p>
+<p>The result is a copy of the parcels with these new columns:</p>
 <ul>
 <li><b>access</b>: Yes, No or Check. Check means that the parcels alone cannot give the answer: the parcel
 opens only onto land at the edge of the layer, or onto a gap closed in on all sides, which may be a plot
 missing from the layer.</li>
 <li><b>acc_note</b>: the reason.</li>
 <li><b>front_m</b>: the length of its boundary on open land, in metres (stricter check only).</li>
+<li><b>road_m</b>: the width of the road reserve in front of the parcel, in metres. It is measured straight across
+to the nearest parcel on the other side, at the narrowest place, and is empty if there is no parcel to measure to.</li>
+<li><b>road_note</b>: whether the road reserve is at least the advised width.</li>
+<li><b>rsv_in_m</b>: how far the parcel reaches into the road reserve drawn from the centre lines, in metres. It is 0
+if the parcel is clear of it, and empty without centre lines.</li>
+<li><b>rsv_note</b>: a note on parcels that reach into it.</li>
 </ul>
 <p><b>Search distance</b>: with a road layer, how far a parcel may be from the road line. Without one, gaps up
 to twice this distance are taken to be roads.</p>
 <p><b>Narrowest access</b>: narrower gaps and shorter frontages are ignored, which also hides small drawing
 errors between parcels. At 0, any gap of 10 cm or more counts.</p>
+<p><b>Road reserve from centre lines</b>: if the road layer has lines, they are taken to be road centre lines and a
+road reserve is drawn around them. Its total width is the road reserve width below, so 12 m gives 6 m on each
+side.</p>
+<p><b>Road reserve width</b>: 12 m, or a figure you choose. It is advised to have roads that are at least 12 m wide. Narrower road reserves get a
+note. This does not change the access answer. Both methods measure the road reserve in the same way, and only gaps
+of at least the narrowest access are measured.</p>
 <p>Your own layers are never changed. The answer is only as good as the drawing: it does not prove a legal
 right of way.</p>"""
 
@@ -64,14 +77,24 @@ class _Styler(QgsProcessingLayerPostProcessorInterface):
         layer.triggerRepaint()
 
 
+class _ReserveStyler(QgsProcessingLayerPostProcessorInterface):
+    """Shows the road reserve see-through, so that parcels under it stay visible."""
+
+    def postProcessLayer(self, layer, context, feedback):  # noqa: N802 (QGIS API name)
+        layer.setRenderer(QgsSingleSymbolRenderer(QgsFillSymbol.createSimple(
+            {"color": "90,100,110,90", "outline_color": "40,50,60,255", "outline_style": "dash"})))
+        layer.triggerRepaint()
+
+
 class CheckAccessAlgorithm(QgsProcessingAlgorithm):
-    PARCELS, ROADS, REACH, WIDTH = "PARCELS", "ROADS", "REACH", "WIDTH"
-    METHOD, CHECKED, LOCKED = "METHOD", "CHECKED", "LOCKED"
+    PARCELS, ROADS, REACH, WIDTH, ADVISED = "PARCELS", "ROADS", "REACH", "WIDTH", "ADVISED"
+    METHOD, CHECKED, LOCKED, RESERVE = "METHOD", "CHECKED", "LOCKED", "RESERVE"
     STRICT, ORIGINAL = 0, 1
 
     def __init__(self):
         super().__init__()
-        self.styler = None      # QGIS does not keep a reference to it
+        self.styler = None      # QGIS does not keep a reference to these
+        self.reserve_styler = None
 
     def createInstance(self):  # noqa: N802 (QGIS API name)
         return CheckAccessAlgorithm()
@@ -103,18 +126,24 @@ class CheckAccessAlgorithm(QgsProcessingAlgorithm):
             self.REACH, "Search distance (metres)", QgsProcessingParameterNumber.Double, 20.0, False, 0.1))
         self.addParameter(QgsProcessingParameterNumber(
             self.WIDTH, "Narrowest access (metres)", QgsProcessingParameterNumber.Double, 3.0, False, 0.0))
+        self.addParameter(QgsProcessingParameterNumber(
+            self.ADVISED, "Road reserve width, total (metres)", QgsProcessingParameterNumber.Double, 12.0, False, 0.1))
         self.addParameter(QgsProcessingParameterFeatureSink(self.CHECKED, "Checked parcels"))
         self.addParameter(QgsProcessingParameterFeatureSink(
             self.LOCKED, "Parcels without access only", optional=True, createByDefault=False))
+        self.addParameter(QgsProcessingParameterFeatureSink(
+            self.RESERVE, "Road reserve (needs road centre lines)", optional=True))
         self.addOutput(QgsProcessingOutputNumber("NO_COUNT", "Parcels without access"))
         self.addOutput(QgsProcessingOutputNumber("CHECK_COUNT", "Parcels to check"))
         self.addOutput(QgsProcessingOutputNumber("YES_COUNT", "Parcels with access"))
+        self.addOutput(QgsProcessingOutputNumber("NARROW_COUNT", "Parcels on a road narrower than advised"))
+        self.addOutput(QgsProcessingOutputNumber("RESERVE_COUNT", "Parcels that reach into the road reserve"))
 
     def checkParameterValues(self, parameters, context):  # noqa: N802 (QGIS API name)
         if self.parameterAsEnum(parameters, self.METHOD, context) == self.ORIGINAL:
             if parameters.get(self.ROADS):
                 return False, "The original method does not use roads. Clear the road layer or use the stricter check."
-        elif (self.parameterAsDouble(parameters, self.WIDTH, context)
+        if (self.parameterAsDouble(parameters, self.WIDTH, context)
                 > self.parameterAsDouble(parameters, self.REACH, context)):
             return False, "The narrowest access cannot be more than the search distance."
         return super().checkParameterValues(parameters, context)
@@ -129,18 +158,24 @@ class CheckAccessAlgorithm(QgsProcessingAlgorithm):
         original = self.parameterAsEnum(parameters, self.METHOD, context) == self.ORIGINAL
         reach = self.parameterAsDouble(parameters, self.REACH, context)
         width = self.parameterAsDouble(parameters, self.WIDTH, context)
+        advised = self.parameterAsDouble(parameters, self.ADVISED, context)
 
         crs = source.sourceCrs()
         skip_checks = QgsProcessingFeatureSource.FlagSkipGeometryValidityChecks
         features = list(source.getFeatures(QgsFeatureRequest(), skip_checks))
         try:
-            if original:
-                results = [(answer, note, None, shape) for answer, note, shape in check_original(
-                    features, source.wkbType(), crs, reach, context, feedback)]
-            else:
-                results = self._strict(source, features, road_source, reach, width, context, feedback, skip_checks)
+            results, shapes, roads, metric = self._strict(source, features, road_source, reach, width, context, feedback, skip_checks)
+            if original:        # keep only the road widths of the stricter check
+                results = [(answer, note, None, strict[3], shape) for (answer, note, shape), strict in zip(
+                    check_original(features, source.wkbType(), crs, reach, context, feedback), results)]
         except core.Cancelled:
             return {}
+
+        centre_lines = [road for road in roads or [] if road.type() == QgsWkbTypes.LineGeometry]
+        reserve, depths = [], [None] * len(features)
+        if centre_lines:
+            reserve = core.road_reserve(centre_lines, advised)
+            depths = core.reserve_depths(shapes, centre_lines, reserve, advised)
 
         fields, answer_field = self._output_fields(source.fields())
         checked, checked_id = self.parameterAsSink(
@@ -151,11 +186,18 @@ class CheckAccessAlgorithm(QgsProcessingAlgorithm):
             parameters, self.LOCKED, context, fields, source.wkbType(), crs)
 
         counts = {core.YES: 0, core.CHECK: 0, core.NO: 0}
-        for feature, (answer, note, frontage, locked_shape) in zip(features, results):
+        measured = narrow = inside = 0
+        for feature, (answer, note, frontage, road_width, locked_shape), depth in zip(features, results, depths):
             counts[answer] += 1
             result = QgsFeature(fields)
             result.setGeometry(feature.geometry())
-            result.setAttributes(feature.attributes() + [answer, note, None if frontage is None else round(frontage, 2)])
+            measured += road_width is not None
+            inside += bool(depth)
+            narrow += road_width is not None and round(road_width, 1) < advised
+            result.setAttributes(feature.attributes() + [
+                answer, note, None if frontage is None else round(frontage, 2),
+                None if road_width is None else round(road_width, 2), core.road_note(road_width, advised),
+                None if depth is None else round(depth, 2), core.reserve_note(depth, advised)])
             if not checked.addFeature(result, QgsFeatureSink.FastInsert):
                 raise QgsProcessingException(self.writeFeatureError(checked, parameters, self.CHECKED))
             if locked is not None and answer == core.NO:
@@ -166,11 +208,22 @@ class CheckAccessAlgorithm(QgsProcessingAlgorithm):
 
         feedback.pushInfo(f"No access: {counts[core.NO]}\nCheck: {counts[core.CHECK]}\n"
                           f"Has access: {counts[core.YES]}")
+        feedback.pushInfo(f"Road reserve measured in front of {measured} parcels. "
+                          f"{narrow} are on a road narrower than {advised:g} m.")
+        if narrow:
+            feedback.pushWarning(f"It is advised to have roads that are at least {advised:g} m wide.")
+        outputs = {}
+        if centre_lines:
+            feedback.pushInfo(f"{inside} parcels reach into the {advised:g} m road reserve.")
+            outputs[self.RESERVE] = self._write_reserve(parameters, context, reserve, advised, metric, crs)
+        elif roads:
+            feedback.pushInfo("The road layer has no lines, so no road reserve was drawn.")
         if context.willLoadLayerOnCompletion(checked_id):
             self.styler = _Styler(answer_field)
             context.layerToLoadOnCompletionDetails(checked_id).setPostProcessor(self.styler)
         return {self.CHECKED: checked_id, self.LOCKED: locked_id, "NO_COUNT": counts[core.NO],
-                "CHECK_COUNT": counts[core.CHECK], "YES_COUNT": counts[core.YES]}
+                "CHECK_COUNT": counts[core.CHECK], "YES_COUNT": counts[core.YES], "NARROW_COUNT": narrow,
+                "RESERVE_COUNT": inside, **outputs}
 
     def _strict(self, source, features, road_source, reach, width, context, feedback, flags):
         crs = source.sourceCrs()
@@ -187,7 +240,29 @@ class CheckAccessAlgorithm(QgsProcessingAlgorithm):
                 feedback.pushWarning("No roads were found near the parcels. Check that both layers have the "
                                      "right coordinate system.")
         results = core.check_access(shapes, roads, reach, width, feedback.setProgress, feedback.isCanceled)
-        return [(answer, note, frontage, None) for answer, note, frontage in results]
+        return [result + (None,) for result in results], shapes, roads, metric
+
+    def _write_reserve(self, parameters, context, reserve, width, metric, crs):
+        fields = QgsFields()
+        fields.append(QgsField("width_m", QVariant.Double, "", 12, 2))
+        sink, sink_id = self.parameterAsSink(parameters, self.RESERVE, context, fields, QgsWkbTypes.MultiPolygon, crs)
+        if sink is None:
+            return None
+        back = QgsCoordinateTransform(metric, crs, context.transformContext())
+        for piece in reserve:
+            feature = QgsFeature(fields)
+            shape = QgsGeometry(piece)
+            if metric != crs:
+                shape.transform(back)
+            shape.convertToMultiType()
+            feature.setGeometry(shape)
+            feature.setAttributes([width])
+            if not sink.addFeature(feature, QgsFeatureSink.FastInsert):
+                raise QgsProcessingException(self.writeFeatureError(sink, parameters, self.RESERVE))
+        if context.willLoadLayerOnCompletion(sink_id):
+            self.reserve_styler = _ReserveStyler()
+            context.layerToLoadOnCompletionDetails(sink_id).setPostProcessor(self.reserve_styler)
+        return sink_id
 
     @staticmethod
     def _metric_crs(source, context, feedback):
@@ -253,7 +328,11 @@ class CheckAccessAlgorithm(QgsProcessingAlgorithm):
         names = []
         for name, kind, length, precision in (("access", QVariant.String, 10, 0),
                                               ("acc_note", QVariant.String, 100, 0),
-                                              ("front_m", QVariant.Double, 12, 2)):
+                                              ("front_m", QVariant.Double, 12, 2),
+                                              ("road_m", QVariant.Double, 12, 2),
+                                              ("road_note", QVariant.String, 120, 0),
+                                              ("rsv_in_m", QVariant.Double, 12, 2),
+                                              ("rsv_note", QVariant.String, 120, 0)):
             unique, number = name, 2
             while unique.lower() in taken:
                 unique, number = f"{name}_{number}", number + 1
